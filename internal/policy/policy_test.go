@@ -20,8 +20,9 @@ func idle(id uint16) Candidate {
 
 func with(c Candidate, f func(*Candidate)) Candidate { f(&c); return c }
 
-func cold(c *Candidate) { c.Warm = known(false) }
-func full(c *Candidate) { c.FreeSlots = 0 }
+func cold(c *Candidate)                   { c.Warm = known(false) }
+func full(c *Candidate)                   { c.FreeSlots = 0 }
+func behind(sec float64) func(*Candidate) { return func(c *Candidate) { c.BacklogSec = sec } }
 func cached(n int) func(*Candidate) {
 	return func(c *Candidate) { c.MatchedTokens = n }
 }
@@ -77,6 +78,19 @@ func TestPick(t *testing.T) {
 			with(with(idle(1), cached(2000)), func(c *Candidate) { c.KVUsage = known(0.9) }),
 			with(idle(2), cached(1500)),
 		}, 1, false},
+		// A free slot isn't a free engine: 9 s of prompts to prefill first.
+		{"prompts_being_prefilled_count_as_wait", 100, []Candidate{
+			with(idle(1), behind(9)), with(idle(2), func(c *Candidate) { c.FreeSlots = 1 }),
+		}, 2, false},
+		// 3000 tokens, 2800 cached: 9 s wait + 1 s prefill = 10 s beats 15 s cold...
+		{"cache_worth_waiting_behind_a_prefill", 3000, []Candidate{with(with(idle(1), cached(2800)), behind(9)), idle(2)}, 1, false},
+		// ...but behind 20 s of prompts it doesn't.
+		{"cache_not_worth_a_long_prefill_ahead", 3000, []Candidate{with(with(idle(1), cached(2800)), behind(20)), idle(2)}, 2, false},
+		// Full: 1 ahead, wait (1+1)/2 × 4 = 4 s, in which its 5 s backlog shrinks to 1 s:
+		// 5 s, not 9 s. The other: 7 s.
+		{"a_backlog_shrinks_while_waiting_for_a_slot", 100, []Candidate{
+			with(with(idle(1), full), func(c *Candidate) { c.QueueAhead, c.BacklogSec = 1, 5 }), with(idle(2), behind(7)),
+		}, 1, true},
 		{"equal_cost_goes_to_lower_utilization", 100, []Candidate{
 			with(idle(1), func(c *Candidate) { c.FreeSlots = 1 }), idle(2),
 		}, 2, false},
@@ -203,6 +217,8 @@ func TestWhy(t *testing.T) {
 		{"warmth_outweighing_load_is_warm", Defaults, []Candidate{with(idle(1), busy), with(idle(2), cold)}, "warm"},
 		// Busier warm with 2800 cached: 1 s prefill. Idle cold: 10 s load + 15 s prefill. Cache saved more.
 		{"cache_and_warmth_is_whichever_saved_more", Defaults, []Candidate{with(with(idle(1), cached(2800)), busy), with(idle(2), cold)}, "cache"},
+		// The idle one has 9 s of prompts ahead.
+		{"another_targets_backlog_outweighing_load_is_backlog", Defaults, []Candidate{with(idle(1), busy), with(idle(2), behind(9))}, "backlog"},
 		{"least_load_policy_is_least_loaded", leastLoad, []Candidate{with(with(idle(1), cached(2800)), busy), idle(2)}, "least_loaded"},
 		{"no_candidate_has_no_why", Defaults, nil, ""},
 	}

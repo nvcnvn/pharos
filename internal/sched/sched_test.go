@@ -616,3 +616,87 @@ func TestAColdBurstLoadsTheModelOnce(t *testing.T) {
 		}
 	}
 }
+
+// A slot can be free while the engine still works through another prompt, and a
+// new request waits for it (llama.cpp v1.2.0, spike 2026-12-24).
+func TestPromptsBeingPrefilledCountAsWait(t *testing.T) {
+	ctx := context.Background()
+	const long, short = 2000, 100 // 10 s and 0.5 s at the default 5 ms per token
+	acquire := func(t *testing.T, e *env, r Request) *Lease {
+		t.Helper()
+		l, err := e.s.Acquire(ctx, "k", r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	backlog := func(e *env, l *Lease) float64 { return e.s.Export().Backlog[l.Target.Key] }
+	two := func(t *testing.T) *env {
+		return setup(t, state.BackendSpec{URL: vllm(t, 4).URL(), Capacity: 4}, state.BackendSpec{URL: vllm(t, 4).URL(), Capacity: 4})
+	}
+
+	t.Run("a_short_request_avoids_the_target_and_returns_after_the_first_byte", func(t *testing.T) {
+		e := two(t)
+		busy := acquire(t, e, Request{Model: "m", PromptTokens: long})
+		// From the second on, utilization alone would send them back.
+		for range 3 {
+			l := acquire(t, e, Request{Model: "m", PromptTokens: short})
+			if l.Target == busy.Target {
+				t.Fatalf("sent behind the long prompt: %s", l.Reason)
+			}
+			l.FirstByte()
+		}
+		busy.FirstByte()
+		if b := backlog(e, busy); b != 0 {
+			t.Errorf("%v s left after the first byte", b)
+		}
+		if l := acquire(t, e, Request{Model: "m", PromptTokens: short}); l.Target != busy.Target {
+			t.Errorf("not sent to the less loaded target once its prefill was over: %s", l.Reason)
+		}
+	})
+	one := func(t *testing.T) (*env, *Lease, *Lease) {
+		e := setup(t, state.BackendSpec{URL: vllm(t, 4).URL(), Capacity: 4})
+		return e, acquire(t, e, Request{Model: "m", PromptTokens: long}), acquire(t, e, Request{Model: "m", PromptTokens: long})
+	}
+	t.Run("time_works_off_the_prompts_in_order", func(t *testing.T) {
+		e, first, second := one(t) // 20 s
+		e.c.now = e.c.now.Add(4 * time.Second)
+		if b := backlog(e, first); b != 16 {
+			t.Errorf("after 4 s: %v s, want 16", b)
+		}
+		first.FirstByte() // faster than estimated: the second hasn't started
+		if b := backlog(e, second); b != 10 {
+			t.Errorf("after the first prompt: %v s, want the second's 10", b)
+		}
+	})
+	t.Run("a_stalled_engine_does_not_keep_its_backlog", func(t *testing.T) {
+		e, first, _ := one(t)
+		e.c.now = e.c.now.Add(time.Minute)
+		if b := backlog(e, first); b != 0 {
+			t.Errorf("%v s left after a minute", b)
+		}
+	})
+	t.Run("a_request_that_ends_without_a_byte_leaves_nothing", func(t *testing.T) {
+		e, first, second := one(t)
+		first.Release(Feedback{})
+		second.Release(Feedback{})
+		first.FirstByte() // late: must do nothing
+		if b := e.s.Export().Backlog; len(b) != 0 || len(e.s.prefills) != 0 {
+			t.Errorf("left: %v", b)
+		}
+	})
+	t.Run("a_peers_backlog_counts_and_runs_down", func(t *testing.T) {
+		e := two(t)
+		ts := e.st.Targets("m")
+		e.s.Merge(1, Gauges{Backlog: map[string]float64{ts[0].Key: 1.5}, Inflight: map[string]int{ts[1].Key: 1}})
+		l := acquire(t, e, Request{Model: "m", PromptTokens: short})
+		if l.Target.Key != ts[1].Key {
+			t.Errorf("sent behind a peer's prompt: %s", l.Reason)
+		}
+		l.Release(Feedback{})
+		e.c.now = e.c.now.Add(1500 * time.Millisecond) // the report still counts, its backlog is over
+		if l := acquire(t, e, Request{Model: "m", PromptTokens: short}); l.Target.Key != ts[0].Key {
+			t.Errorf("a peer's backlog didn't run down: %s", l.Reason)
+		}
+	})
+}

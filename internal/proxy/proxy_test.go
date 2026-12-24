@@ -1129,3 +1129,27 @@ func TestWithModel(t *testing.T) {
 		})
 	}
 }
+
+// A long prompt counts as wait on its target only until its first token has
+// come back, not until its reply ends.
+func TestBacklogEndsAtTheFirstToken(t *testing.T) {
+	f := fakeengine.New(fakeengine.Config{Kind: engine.LlamaCpp, Models: []fakeengine.Model{{Name: "m"}}, PrefillSecTok: 1e-4, Speed: 1})
+	t.Cleanup(f.Close)
+	e := start(t, state.BackendSpec{URL: f.URL()})
+	e.rounds(1)
+	release := f.Hold() // pauses the reply after its first token
+	defer release()
+	resp := make(chan *http.Response, 1)
+	go func() { resp <- post(context.Background(), t, e.srv.URL+"/v1/chat/completions", chatBody("m", long)) }()
+	until := func(what string, cond func(sched.Gauges) bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !cond(e.sc.Export()); runtime.Gosched() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never happened: %+v", what, e.sc.Export())
+			}
+		}
+	}
+	until("backlog while it prefills", func(g sched.Gauges) bool { return len(g.Backlog) == 1 })
+	until("no backlog with the reply still running", func(g sched.Gauges) bool { return len(g.Backlog) == 0 && len(g.Inflight) == 1 })
+	(<-resp).Body.Close()
+}

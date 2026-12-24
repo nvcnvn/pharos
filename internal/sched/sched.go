@@ -58,6 +58,7 @@ type Sched struct {
 	// ponytail: global sched lock; per-model locks if routing throughput ever matters (>~5k rps).
 	mu       sync.Mutex
 	inflight map[uint16]int
+	prefills map[uint16]*prefills
 	queues   map[string]*list.List // key -> FIFO of *waiter
 	keys     []string              // keys with waiters, in round-robin order
 	turns    map[string]int        // grants the key at the front had in its current turn
@@ -71,6 +72,33 @@ type Sched struct {
 type Gauges struct {
 	Inflight map[string]int
 	Waiting  map[string]int
+	Backlog  map[string]float64 // seconds of prefill per target key (policy.Candidate.BacklogSec); a peer from before it sends none
+}
+
+// prefills are the requests dispatched to one target that have no first byte
+// yet, in order. Engines prefill one after the other, so time passing works
+// off the first, then the next: a stalled engine, or a reply that isn't
+// streamed, doesn't keep its share. ponytail: a cold target's share also runs
+// down while the model loads.
+type prefills struct {
+	leases []*Lease
+	at     time.Time // when the leases' prefillSec was last brought up to date
+}
+
+// left brings the shares up to now and returns their sum in seconds.
+func (p *prefills) left(now time.Time) (sum float64) {
+	if p == nil {
+		return 0
+	}
+	passed := max(now.Sub(p.at).Seconds(), 0)
+	p.at = now
+	for _, l := range p.leases {
+		done := min(passed, l.prefillSec)
+		passed -= done
+		l.prefillSec -= done
+		sum += l.prefillSec
+	}
+	return sum
 }
 
 type peerGauges struct {
@@ -102,7 +130,7 @@ func New(st *state.State, px *prefix.Index, cfg Config) *Sched {
 	}
 	return &Sched{
 		st: st, px: px, cfg: cfg, seed: rand.Uint64,
-		inflight: map[uint16]int{}, queues: map[string]*list.List{}, turns: map[string]int{}, waiting: map[string]int{}, peers: map[uint64]peerGauges{},
+		inflight: map[uint16]int{}, prefills: map[uint16]*prefills{}, queues: map[string]*list.List{}, turns: map[string]int{}, waiting: map[string]int{}, peers: map[uint64]peerGauges{},
 	}
 }
 
@@ -110,10 +138,14 @@ func New(st *state.State, px *prefix.Index, cfg Config) *Sched {
 func (s *Sched) Export() Gauges {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g := Gauges{Inflight: make(map[string]int, len(s.inflight)), Waiting: maps.Clone(s.waiting)}
+	g := Gauges{Inflight: make(map[string]int, len(s.inflight)), Waiting: maps.Clone(s.waiting), Backlog: map[string]float64{}}
+	now := s.st.Now()
 	for id, n := range s.inflight {
 		if t := s.st.Target(id); t != nil {
 			g.Inflight[t.Key] += n
+			if sec := s.prefills[id].left(now); sec > 0 {
+				g.Backlog[t.Key] += sec
+			}
 		}
 	}
 	return g
@@ -173,6 +205,10 @@ type Lease struct {
 	req       Request
 	predicted int // cached tokens the prefix index predicted
 	released  bool
+	// prefillSec is what is left of the prefill the policy estimated; behind:
+	// other prompts were ahead of it, so its TTFT isn't its own prefill.
+	prefillSec float64
+	behind     bool
 }
 
 // Feedback is what the proxy learned from the request.
@@ -233,6 +269,29 @@ func (s *Sched) Acquire(ctx context.Context, key string, r Request) (*Lease, err
 	}
 }
 
+// FirstByte says the engine finished the request's prefill. Calling it is
+// optional, and pointless after Release.
+func (l *Lease) FirstByte() {
+	l.s.mu.Lock()
+	defer l.s.mu.Unlock()
+	if l.s.prefilledLocked(l) {
+		l.s.drainLocked() // a waiter may now prefer this target
+	}
+}
+
+// prefilledLocked takes l out of its target's backlog, if it is still in it.
+func (s *Sched) prefilledLocked(l *Lease) bool {
+	p := s.prefills[l.Target.ID]
+	if p == nil || !slices.Contains(p.leases, l) {
+		return false
+	}
+	p.left(s.st.Now())
+	if p.leases = slices.DeleteFunc(p.leases, func(o *Lease) bool { return o == l }); len(p.leases) == 0 {
+		delete(s.prefills, l.Target.ID)
+	}
+	return true
+}
+
 // Release returns the slot and applies the request's feedback: speed
 // estimates, and a prefix correction when the engine had far less cached than
 // predicted. It returns how the prediction compared with the engine's cached
@@ -247,6 +306,7 @@ func (l *Lease) Release(fb Feedback) (prefixOutcome string) {
 		return ""
 	}
 	l.released = true
+	s.prefilledLocked(l)
 	if s.inflight[l.Target.ID]--; s.inflight[l.Target.ID] <= 0 {
 		delete(s.inflight, l.Target.ID)
 	}
@@ -280,7 +340,7 @@ func (l *Lease) Release(fb Feedback) (prefixOutcome string) {
 		default:
 			prefixOutcome = "miss"
 		}
-		l.Target.Observe(state.Observation{At: s.st.Now(), Cold: l.Cold, Streamed: fb.Streamed, TTFT: fb.TTFT, Duration: fb.Duration, Usage: fb.Usage})
+		l.Target.Observe(state.Observation{At: s.st.Now(), Cold: l.Cold, Behind: l.behind, Streamed: fb.Streamed, TTFT: fb.TTFT, Duration: fb.Duration, Usage: fb.Usage})
 	}
 	s.drainLocked()
 	return prefixOutcome
@@ -372,10 +432,10 @@ func (s *Sched) tryLocked(r Request) (*Lease, error) {
 	}
 	// Peers' requests, from reports newer than peerSilence.
 	peerWaiting := 0
-	var fresh []Gauges
+	var fresh []peerGauges
 	for _, p := range s.peers {
 		if now.Sub(p.at) <= peerSilence {
-			fresh = append(fresh, p.g)
+			fresh = append(fresh, p)
 			peerWaiting += p.g.Waiting[r.Model]
 		}
 	}
@@ -400,9 +460,10 @@ func (s *Sched) tryLocked(r Request) (*Lease, error) {
 		case t.Backend.Spec.Capacity > 0:
 			capacity = t.Backend.Spec.Capacity
 		}
-		peerInflight := 0
-		for _, g := range fresh {
-			peerInflight += g.Inflight[t.Key]
+		peerInflight, backlog := 0, s.prefills[t.ID].left(now)
+		for _, p := range fresh {
+			peerInflight += p.g.Inflight[t.Key]
+			backlog += max(p.g.Backlog[t.Key]-now.Sub(p.at).Seconds(), 0)
 		}
 		occupied := s.inflight[t.ID] + peerInflight
 		if v.Running.OK && v.Running.V > occupied {
@@ -423,6 +484,7 @@ func (s *Sched) tryLocked(r Request) (*Lease, error) {
 			Capacity:      capacity,
 			FreeSlots:     free,
 			QueueAhead:    max(ahead, 0),
+			BacklogSec:    backlog,
 			KVUsage:       policy.Opt[float64](v.KVUsage),
 			MatchedTokens: matched[t.ID].Bytes / bytesPerToken,
 			PrefillSecTok: policy.Opt[float64](prefill),
@@ -442,7 +504,14 @@ func (s *Sched) tryLocked(r Request) (*Lease, error) {
 	t := byID[d.TargetID]
 	c := cands[slices.IndexFunc(cands, func(c policy.Candidate) bool { return c.TargetID == d.TargetID })]
 	s.inflight[t.ID]++
-	l := &Lease{Target: t, Reason: d.Reason, Why: d.Why, Cold: c.Warm.OK && !c.Warm.V, s: s, req: r, predicted: c.MatchedTokens}
+	l := &Lease{Target: t, Reason: d.Reason, Why: d.Why, Cold: c.Warm.OK && !c.Warm.V, s: s, req: r, predicted: c.MatchedTokens, behind: c.BacklogSec > 0}
+	l.prefillSec = d.Scores[slices.IndexFunc(d.Scores, func(sc policy.Score) bool { return sc.TargetID == t.ID })].Prefill
+	p := s.prefills[t.ID]
+	if p == nil {
+		p = &prefills{at: now}
+		s.prefills[t.ID] = p
+	}
+	p.leases = append(p.leases, l) // left(now) ran for this target above
 	if l.predicted >= minCorrection {
 		l.PrefixSource = matched[t.ID].Source.String()
 	}

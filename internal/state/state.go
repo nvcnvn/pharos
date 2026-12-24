@@ -678,9 +678,11 @@ func (e ewma) get() engine.Opt[float64] {
 
 // Observation is what one finished request tells about its target.
 type Observation struct {
-	At       time.Time // when the reply ended; zero = unknown
-	Cold     bool      // dispatched while the model wasn't loaded
-	Streamed bool      // TTFT is time to the first token, not to the whole reply
+	At     time.Time // when the reply ended; zero = unknown
+	Cold   bool      // dispatched while the model wasn't loaded
+	Behind bool      // dispatched behind other prompts: TTFT holds their prefill too, and so does part
+	// of the prefill time Ollama reports (0.40.25: 1.8 s for 105 tokens that took 0.27 s alone)
+	Streamed bool // TTFT is time to the first token, not to the whole reply
 	TTFT     time.Duration
 	Duration time.Duration
 	Usage    engine.Usage
@@ -719,6 +721,7 @@ func (t *Target) Observe(o Observation) {
 	uncached := float64(u.PromptTokens.V - u.CachedTokens.V)
 	switch {
 	case uncached < minPrefillTokens:
+	case o.Behind && t.prefill.get().OK: // not its own prefill time; as a first sample it still beats the default
 	case u.PrefillSec.OK:
 		t.prefill.add(u.PrefillSec.V / uncached)
 	case o.Streamed && !o.Cold && o.TTFT > 0:

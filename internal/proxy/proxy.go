@@ -500,7 +500,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, l *sched.Lease, 
 	w.WriteHeader(resp.StatusCode)
 
 	t := tap{strip: c.strip}
-	ttft, readErr, writeErr := copyFlush(w, resp.Body, &t, start)
+	ttft, readErr, writeErr := copyFlush(w, resp.Body, &t, start, l.FirstByte)
 	if rest := t.close(); len(rest) > 0 && writeErr == nil {
 		_, writeErr = w.Write(rest)
 	}
@@ -545,8 +545,9 @@ var hopByHop = map[string]bool{
 var bufs = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 
 // copyFlush copies body to w, flushing after every read so each token reaches
-// the client as soon as the engine sends it. ttft is the time to the first byte.
-func copyFlush(w http.ResponseWriter, body io.Reader, t *tap, start time.Time) (ttft time.Duration, readErr, writeErr error) {
+// the client as soon as the engine sends it. ttft is the time to the first byte,
+// when first is called.
+func copyFlush(w http.ResponseWriter, body io.Reader, t *tap, start time.Time, first func()) (ttft time.Duration, readErr, writeErr error) {
 	bp := bufs.Get().(*[]byte)
 	defer bufs.Put(bp)
 	buf := *bp
@@ -556,6 +557,7 @@ func copyFlush(w http.ResponseWriter, body io.Reader, t *tap, start time.Time) (
 		if n > 0 {
 			if ttft == 0 {
 				ttft = time.Since(start)
+				first()
 			}
 			if out := t.write(buf[:n]); len(out) > 0 {
 				if _, err := w.Write(out); err != nil {
