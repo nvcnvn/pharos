@@ -47,11 +47,15 @@ type RouteReq struct {
 
 // Candidate is one target that serves the requested model.
 type Candidate struct {
-	TargetID      uint16
-	Warm          Opt[bool] // model loaded; unknown on engines that don't report residency (always loaded)
-	Capacity      int       // slots: engine-reported, configured or the scheduler's fallback
-	FreeSlots     int       // capacity minus occupied; 0 when the engine reports waiting requests
-	QueueAhead    int       // router waiters for the model plus engine-reported waiting
+	TargetID   uint16
+	Warm       Opt[bool] // model loaded; unknown on engines that don't report residency (always loaded)
+	Capacity   int       // slots: engine-reported, configured or the scheduler's fallback
+	FreeSlots  int       // capacity minus occupied; 0 when the engine reports waiting requests
+	QueueAhead int       // router waiters for the model plus engine-reported waiting
+	// BacklogSec is the prefill time of the prompts dispatched there that have
+	// no first byte yet. An engine prefills them ahead of a new request even
+	// with slots free (llama.cpp v1.2.0: all of it, spike 2026-12-24).
+	BacklogSec    float64
 	KVUsage       Opt[float64]
 	MatchedTokens int // prefix the target recently served, from the prefix index
 	PrefillSecTok Opt[float64]
@@ -83,8 +87,9 @@ type Decision struct {
 	Reason   string
 	// Why is Reason as a fixed category, for metrics: "only_choice" (one
 	// feasible candidate), "least_loaded" (the pick is among the least
-	// utilized), "cache" (its cached prefix outweighed load) or "warm" (its
-	// loaded model outweighed load). "" if !OK.
+	// utilized), "cache" (its cached prefix outweighed load), "warm" (its
+	// loaded model outweighed load) or "backlog" (the least utilized target
+	// has more prompts to prefill first). "" if !OK.
 	Why    string
 	Scores []Score
 }
@@ -114,6 +119,7 @@ func Pick(r RouteReq, cands []Candidate, cfg Config) Decision {
 		if c.FreeSlots <= 0 {
 			s.Wait = float64(c.QueueAhead+1) / float64(capacity) * or(c.ServiceSec, serviceSec)
 		}
+		s.Wait = max(s.Wait, c.BacklogSec) // the backlog shrinks while the request waits for a slot
 		if c.Warm.OK && !c.Warm.V && !c.Loading {
 			s.Load = or(c.LoadSec, loadSec)
 			s.Infeasible = c.FitsIfCold.OK && !c.FitsIfCold.V
@@ -140,7 +146,7 @@ func Pick(r RouteReq, cands []Candidate, cfg Config) Decision {
 }
 
 // why compares the pick with the least utilized target it beat, the cheapest
-// among ties: whichever of load and prefill it saved more on won it.
+// among ties: whichever of wait, load and prefill it saved more on won it.
 func why(s Score, all []Score) string {
 	feasible := 0
 	var alt Score
@@ -157,6 +163,8 @@ func why(s Score, all []Score) string {
 		return "only_choice"
 	case s.Util <= alt.Util:
 		return "least_loaded"
+	case alt.Wait-s.Wait > max(alt.Load-s.Load, alt.Prefill-s.Prefill):
+		return "backlog"
 	case alt.Load-s.Load > alt.Prefill-s.Prefill:
 		return "warm"
 	}

@@ -295,6 +295,28 @@ func TestUnreachableBackend(t *testing.T) {
 	}
 }
 
+// The time to first token of a request that waited for other prompts isn't its
+// own prefill time. It only stands in until a clean sample comes.
+func TestPrefillSpeedIgnoresRequestsBehindOthers(t *testing.T) {
+	seen := func(behind bool, ttft time.Duration) Observation {
+		return Observation{Streamed: true, Behind: behind, TTFT: ttft, Duration: ttft, Usage: engine.Usage{PromptTokens: engine.Opt[int]{V: 1000, OK: true}, CachedTokens: engine.Opt[int]{V: 0, OK: true}}}
+	}
+	reported := seen(true, 9*time.Second)
+	reported.Usage.PrefillSec = engine.Opt[float64]{V: 6, OK: true}
+	tg := &Target{}
+	tg.Observe(seen(true, 9*time.Second))
+	if p, _, _ := tg.Estimates(); !p.OK {
+		t.Error("the only sample there is taught nothing")
+	}
+	tg = &Target{}
+	tg.Observe(seen(false, time.Second))
+	tg.Observe(seen(true, 9*time.Second))
+	tg.Observe(reported) // the engine's own number, inflated too
+	if p, _, _ := tg.Estimates(); p.V != 0.001 {
+		t.Errorf("prefill %v s per token, want the clean sample's 0.001", p.V)
+	}
+}
+
 func TestObserve(t *testing.T) {
 	cached := func(prompt, cached int) engine.Usage {
 		return engine.Usage{PromptTokens: engine.Opt[int]{V: prompt, OK: true}, CachedTokens: engine.Opt[int]{V: cached, OK: true}}

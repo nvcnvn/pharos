@@ -366,6 +366,7 @@ type Candidate struct {
     Capacity       int          // slots per target: engine-reported, config, or the §8 fallback
     FreeSlots      int          // capacity - occupied (see §8)
     QueueAhead     int          // router waiters (all instances) + engine-reported waiting
+    BacklogSec     float64      // prefill time of prompts dispatched there that have no first byte yet (see §8)
     KVUsage        Opt[float64]
     MatchedTokens  int          // from prefix index
     PrefillSecTok, LoadSec, ServiceSec Opt[float64]
@@ -385,7 +386,11 @@ type Decision struct {
 
 ```
 est_ttft = wait + load + prefill
-  wait    = 0 if FreeSlots > 0 else (QueueAhead+1) / Capacity × ServiceSec
+  wait    = max(slot, BacklogSec)
+            slot = 0 if FreeSlots > 0 else (QueueAhead+1) / Capacity × ServiceSec
+            (a free slot isn't a free engine: prompts are prefilled one after the other, whatever slots are
+             free, and a cached prefix doesn't jump that queue. max, not a sum: the backlog shrinks while
+             the request waits for its slot)
   load    = LoadSec if Warm is known false and not Loading, else 0 (infeasible if !FitsIfCold)
             (residency unknown = an engine that doesn't report it: its one model is always loaded)
             (Loading = requests in flight on the cold target, or the engine reports it loading: the
@@ -400,7 +405,7 @@ est_ttft = wait + load + prefill
 - If the best target has no free slot, return `Enqueue`.
 - Unknown estimates fall back to the fleet median (over the candidates), then to `policy.Defaults`: 5 ms per prefill token (measured cold on CPU with Qwen2.5-0.5B, 3.1–15 ms, captures), 10 s per load and 5 s per request (not measured on real models [U]). A missing signal never becomes 0.
 
-**Why a cost model rather than SMG-style thresholds:** it gives one comparable unit across heterogeneous hardware. Cache affinity turns into "prefill time saved", reload thrash into "load time paid", and imbalance into "wait". Prefix herding corrects itself, because piling onto the cached target raises its `wait`. It also yields a human-readable reason for every decision.
+**Why a cost model rather than SMG-style thresholds:** it gives one comparable unit across heterogeneous hardware. Cache affinity turns into "prefill time saved", reload thrash into "load time paid", and imbalance into "wait". Prefix herding corrects itself, because piling onto the cached target raises its `wait`. The backlog is what makes that true before the target is full: on real engines a follow-up with its prefix cached took 0.15 s alone and 6.4 s behind a 1,500-token prompt ([spike](spikes/2026-12-24-prefill-backlog.md)). It also yields a human-readable reason for every decision.
 
 **`least-load` policy:** the same signature, scoring on utilization only. This is the escape hatch if the estimates misbehave on some fleet.
 
@@ -431,13 +436,15 @@ func (l *Lease) Release(fb Feedback)
   ```
 
   The engine term covers clients that bypass Pharos, and peers that are partitioned from us. The peer term covers the 1–2 s the engine's metrics lag behind. "Fresh" also means no reply on the target ended since the fast scrape: until the next one, the engine's `Running` and `Waiting` still hold the slot that reply freed, so the local count is used. Otherwise the queue waits up to one fast interval for a slot that is free (llama.cpp b6890 in a 16-user cold burst: 4–6 slot-seconds idle per run while requests queued, none after). Peer inflight arrives every sync tick (§12). Two instances may grant the last slot within the same tick, which overcommits a target by at most N−1 requests. The engine queues the excess briefly. This is the price of not coordinating, and it's the same thing any engine does under load.
+- **Prefill backlog** (`BacklogSec`, §7). Each lease carries the prefill seconds the policy estimated for it, and stays in its target's backlog until the proxy sees the reply's first byte (`Lease.FirstByte`) or the request ends. Time works the shares off in dispatch order, so a stalled engine, or a reply that isn't streamed, doesn't keep its share. Peers send theirs with the gauges, in seconds; a report runs down until the next one. A request dispatched behind a backlog teaches no prefill speed once the target has an estimate: its TTFT includes the wait, and so does part of the prefill time Ollama reports (0.40.25: 1.8 s for 105 tokens that took 0.27 s alone).
+  `// ponytail: a cold target's share also runs down while the model loads`
 - **Fair queue.** Waiters are kept in per-key FIFOs and served round-robin across keys, weighted by the key's `weight` (deficit round-robin): a key keeps its turn until it has had as many grants as its weight, which also holds when slots free one at a time. When a slot is released, locally or by a peer (seen as its inflight dropping), the next waiter is re-run through `policy.Pick` with the freed slot now counted. A waiter can therefore land on a different target than the one it waited for, if that target is now better. Each instance keeps its own queue. Behind a round-robin load balancer each instance sees a share of every key's traffic, so fairness holds approximately across the cluster. A retry (§9 step 5) goes to the front of its key's FIFO: it already waited its turn, and an engine that refuses at once (llama.cpp without `--jinja`, to every request with `tools`) would otherwise send it to the back.
 - **Waiting without a feasible target.** If every candidate is cold and loading it would evict a model with requests in flight, the request waits in the queue until one becomes evictable, rather than failing. It fails at once only when no up backend serves the model (404 for a model no backend lists, 503 otherwise). The queue is bounded (1000 waiters per instance, then 429).
 - **Engine-freed slots.** Every scrape round kicks the queue, so a slot the engine frees (a client that bypasses Pharos finishing) serves the next waiter within one fast interval.
 - **Capacity per target** is taken from the engine where reported (llama.cpp `total_slots`, SGLang `max_running_requests`), otherwise from config (for example Ollama's `OLLAMA_NUM_PARALLEL`). If neither is known, the target counts as saturated when the engine reports `Waiting > 0` or after 2 in-flight requests. That default is conservative and can be overridden.
 - **Cancellation.** If the client disconnects, the context is cancelled: the waiter leaves the queue, or the upstream request is aborted (the engine stops generating) and the lease is released.
 - **Quotas** are checked at admission through `usage` (§11): requests per minute and tokens per day, both summed across all instances.
-- **Gauges for peers.** `Export()` returns this instance's inflight per target key and waiters per model. `Merge(origin, gauges)` replaces that origin's last report and re-runs the queue (a peer's freed slot); a report counts until the origin has been silent for 2 s. `Forget(origin)` drops it at once (a `Leaving` delta). Prefix records and corrections go to peers through `Config.OnPrefix`.
+- **Gauges for peers.** `Export()` returns this instance's inflight and prefill backlog per target key, and waiters per model. `Merge(origin, gauges)` replaces that origin's last report and re-runs the queue (a peer's freed slot); a report counts until the origin has been silent for 2 s. `Forget(origin)` drops it at once (a `Leaving` delta). Prefix records and corrections go to peers through `Config.OnPrefix`.
 
 ---
 
@@ -666,7 +673,7 @@ type Snapshot struct {       // GET /peer/snapshot; also the state file
     |---|---|---|
     | `admission` | `ok`, `unauthorized`, `bad_request`, `too_large`, `model_not_allowed`, `rate_limited`, `quota_exceeded` | |
     | `usage` | `pharos_asked`, `client_asked` | streamed chat only: whether Pharos added `include_usage` (§9) |
-    | `route` | `only_choice`, `least_loaded`, `cache`, `warm`; `unknown_model`, `unavailable`, `queue_full`, `client_left` | why the target won (`policy.Decision.Why`: `cache` = its cached prefix outweighed load, `warm` = its loaded model did; whichever saved more against the least utilized target), or why none did; once per attempt |
+    | `route` | `only_choice`, `least_loaded`, `cache`, `warm`, `backlog`; `unknown_model`, `unavailable`, `queue_full`, `client_left` | why the target won (`policy.Decision.Why`: `cache` = its cached prefix outweighed load, `warm` = its loaded model did, `backlog` = the least utilized target had more prompts to prefill first; whichever saved more against the least utilized target), or why none did; once per attempt |
     | `queue` | `immediate`, `waited` | whether the request waited in the fair queue; once per attempt |
     | `load` | `cold_start`, `unexpected_load`, `control` | `cold_start`: the dispatch paid a model load. `unexpected_load`: dispatched as warm, but the engine reports it loaded the model (residency was a scrape behind an unload); learned as load time. Only engines that report a load time (Ollama's native API) can show it. `control`: an Ollama chat or generate with no messages or prompt, which only loads or unloads the model (the ollama CLI's `rm` and `stop` send one); forwarded, and not learned from |
     | `prefix` | `predicted_hit`, `wrong_prediction`, `unpredicted_hit`, `miss`, `unknown` | the prefix index's prediction against the engine's cached tokens (§6); `wrong_prediction` is the one it corrects; `unknown` = the engine reported no cached tokens |
@@ -739,6 +746,7 @@ Five layers, fastest first. Everything except layer 4 runs on `go test ./...` wi
 | Capacity 2 when unknown | `sched.DefaultCapacity` | Assumed. mlx-lm 0.31.3 batches 4 at single-request speed and up to 32 by default (2026-09-29 spike) |
 | Prefill 0.5 ms/token, decode 30 ms/token, load 8 s, 10 GB per host, 32k-token cache, 2 slots | `internal/sim` fleet | Assumed |
 | Tools are prompt text ahead of the messages, cached with them | fakes | Measured: Open WebUI's 35 tools took a 46-token chat to 4963 prompt tokens on Ollama 0.32.15 and 6258 on llama.cpp b6890 `--jinja`, 6257 of them cached on a repeat (2026-09-29) |
+| Ollama and llama.cpp prefill one prompt at a time, vLLM side by side | fakes | Measured for llama.cpp v1.2.0 and Ollama 0.40.25 on CPU ([spike](spikes/2026-12-24-prefill-backlog.md)); vLLM assumed |
 | LRU unload under memory pressure; LRU prefix cache in 16-token blocks | fakes | Assumed; llama.cpp's slot and host-memory cache behavior is [U] (§16 Q3) |
 | Ollama and llama.cpp cache per slot: a slot holds the last prompt it served, and a request takes the free slot holding the longest prefix; vLLM shares one cache | fakes | Measured for Ollama 0.32.15 and llama.cpp b6890 (a request beside one holding its prefix prefilled it in full, 2026-10-01); slot choice and vLLM assumed |
 
@@ -776,7 +784,7 @@ The first two rows are benchmarked, reported rather than asserted (timing assert
 
 ## 16. Open questions (resolve with layer-5 simulation and layer-4 tests)
 
-1. Is the cost model's estimate quality good enough on a real mixed fleet, or do we need SMG-style thresholds as a guard? One gap is known: `wait` is 0 while a slot is free, but on llama.cpp v1.2.0 a request waits for every uncached prompt still prefilling there (0.4 s to first token alone, 9.2 s beside 2,000 tokens; [spike](spikes/2026-12-24-prefill-backlog.md)).
+1. Is the cost model's estimate quality good enough on a real mixed fleet, or do we need SMG-style thresholds as a guard? One gap is closed: `wait` was 0 while a slot was free, though a request waits for every uncached prompt still prefilling there; it now counts them (`BacklogSec`, §7; [spike](spikes/2026-12-24-prefill-backlog.md)). Checked on real llama.cpp on CPU; a scenario run on Metal is still to do.
 2. ~~Does Ollama report cached prompt tokens at all?~~ Yes, on 0.34.4 (spike 2026-09-27). It is reported from v0.33.3 on. For older versions, prefix correction for Ollama relies on `prompt_eval_duration` anomalies, and those are large: a 3,211-token prefix took 12.8–48 s cold and 20–47 ms warm on v0.12.4–v0.33.2 ([spike](spikes/2026-09-27-older-versions.md)).
 3. llama.cpp slot selection and host-memory prompt cache behavior [U]: does routing to the right server suffice, or do slot counts need modelling? Both Ollama 0.32.15 and llama.cpp b6890 cache per slot (§6, Record), so the index records a prompt only once its request ends; llama.cpp v1.2.0 gives a returning conversation the free slot that holds its prefix (3 of 3, [spike](spikes/2026-12-24-prefill-backlog.md)); what it does when that slot is busy, and Ollama, are still [U].
 4. Default capacity for Ollama when `OLLAMA_NUM_PARALLEL` isn't configured.
