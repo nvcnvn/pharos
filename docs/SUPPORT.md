@@ -78,7 +78,7 @@ Kind `vllm`, single model.
 - v0.11.1 and v0.10.2 leave `prompt_tokens_details` out of a reply with nothing cached, so cached tokens read unknown there, not 0 (fixture).
 - v0.30.0 moves `system_fingerprint` from the last content chunk to the usage chunk when `include_usage` is on, so a client streaming through Pharos without it doesn't get `system_fingerprint`; the rest of the stream is byte-identical (compared by hand, 2026-09-28).
 - `vllm:gpu_cache_usage_perc` exists only in v0.10.2 (same values as `kv_cache_usage_perc`) and has no probe.
-- v0.10.2, v0.12.0 and v0.16.0 CPU images need AVX-512 (SIGILL without it).
+- v0.10.2, v0.12.0 and v0.16.0 CPU images need AVX-512 (SIGILL without it). So do v0.34.0 and v0.35.0, which start without it but never get ready: in the nightly runs of 2026-11-17 to 2026-12-24 all 28 on a CPU with AVX-512 passed and all 10 without it (EPYC 7763) timed out after 900 s. v0.31.0 and v0.32.0 passed without it (9 of 9).
 
 ## SGLang
 
@@ -86,10 +86,10 @@ Kind `sglang`, single model. Detected by `/get_server_info`, which no other capt
 
 | Version | Version | Models | Residency | VRAM | Size | Running | Waiting | Capacity | KV usage | Cached tokens in replies |
 |---|---|---|---|---|---|---|---|---|---|---|
-| v0.5.20 (`-xeon`, amd64) | `sglang-version` fixture | `openai-models` fixture | unknown (always loaded) | unknown | unknown | `sglang-running` fixture | `sglang-waiting` fixture | `sglang-max-running-requests` fixture | unknown | `prompt_tokens_details.cached_tokens`, only with `--enable-cache-report` (fixture) |
+| v0.5.20 (`-xeon`, amd64) | `sglang-version` fixture | `openai-models` fixture | unknown (always loaded) | unknown | unknown | `sglang-running` **live** | `sglang-waiting` **live** | `sglang-max-running-requests` **live** | unknown | `prompt_tokens_details.cached_tokens` **live**, only with `--enable-cache-report` |
 | v0.5.11, v0.5.8, v0.5.5.post3 | `sglang-version` fixture | `openai-models` fixture | unknown (always loaded) | unknown | unknown | `sglang-running` fixture | `sglang-waiting` fixture | `sglang-max-running-requests` fixture | unknown | `prompt_tokens_details.cached_tokens` (fixture) |
 
-- **Not live-tested yet.** `TestLive` now asserts SGLang like vLLM (busy → 2 running and 2 waiting, saturated → 2 and 6, capacity 2), but it runs only in the nightly job: the `-xeon` image needs amd64 with AVX-512, and doesn't run on arm64 here. On a host without AVX-512 the test skips (profile `needs()`), not fails. Until a nightly run passes, every SGLang cell is fixture only.
+- **Live only in the nightly job:** the `-xeon` image needs amd64 with AVX-512, so it doesn't run on arm64 here, and the test skips on runners without it (profile `needs()`), nearly half of the nights. `TestLive` asserts SGLang like vLLM (busy → 2 running and 2 waiting, saturated → 2 and 6, capacity 2, cached tokens on a repeated prefix) and passed on v0.5.20, v0.5.21, v0.5.22, v0.5.23 and v1.0.0 (nightly runs, 2026-09-28 to 2026-12-22). One v0.5.21 run (2026-10-18) read 1 running in the busy state and 2 when saturated.
 - v0.5.5.post3 to v0.5.11 ran only 1 request with `--max-running-requests 2`: busy reads 1 running and 2 waiting, saturated 1 and 6 (fixture). Capacity still reads 2, the configured value; `Waiting > 0` marks the target full anyway.
 - v0.5.11 still counts 4 queued after the clients cancelled (`cancelled` capture); the next scrape after the queue drains reads 0 [U: not captured].
 - Running and Waiting are per model (`model_name` label), Capacity is for the whole backend; a target takes each signal from its model, else from the backend.
