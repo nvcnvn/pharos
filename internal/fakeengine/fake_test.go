@@ -234,3 +234,30 @@ func recordedStatus(s int) int {
 	}
 	return s
 }
+
+// llama.cpp prefills one prompt at a time, whatever slots are free: a short
+// prompt waits for the long one ahead of it (v1.2.0, spike 2026-12-24).
+func TestPromptsPrefillInTurn(t *testing.T) {
+	e := New(Config{Kind: engine.LlamaCpp, Models: []Model{{Name: "m"}}, Slots: 4, PrefillSecTok: 1e-4, Speed: 1})
+	defer e.Close()
+	first := make(chan string, 2)
+	send := func(name string, words int) {
+		body := fmt.Sprintf(`{"model":"m","stream":true,"messages":[{"role":"user","content":"%s"}]}`, strings.Repeat(name, words))
+		resp, err := http.Post(e.URL()+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			first <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		resp.Body.Read(make([]byte, 1))
+		first <- name
+	}
+	go send("long", 4000) // 0.4 s
+	if err := e.WaitFor(func(c Counters) bool { return c.Running == 1 }, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	go send("short", 800) // 0.1 s: first if they prefilled side by side
+	if a, b := <-first, <-first; a != "long" || b != "short" {
+		t.Errorf("first tokens in order %s, %s; want the long prompt's first", a, b)
+	}
+}
