@@ -14,7 +14,7 @@ Pharos is built bottom-up (see the [build order](docs/ARCHITECTURE.md#17-build-o
 - 2–3 instances sharing prefix routing, in-flight counts, speed estimates and usage peer to peer (`peers:`), and a state file (`state_file:`) that keeps them across restarts;
 - API keys with per-key model allow-lists, requests-per-minute and daily token quotas, and weighted fair queueing; usage history per key and model; `/metrics`, a `/status` page, and a graceful drain on shutdown. Keys and backends reload from the config file without a restart.
 
-**Not built yet:** model aliases, config overrides from environment variables, and several of the planned metrics ([ARCHITECTURE §13](docs/ARCHITECTURE.md#13-observability-internalobs)). There are no releases, Docker images or Helm charts for now.
+**Not built yet:** config overrides from environment variables, and several of the planned metrics ([ARCHITECTURE §13](docs/ARCHITECTURE.md#13-observability-internalobs)). There are no releases, Docker images or Helm charts for now.
 
 ## Try `pharos serve`
 

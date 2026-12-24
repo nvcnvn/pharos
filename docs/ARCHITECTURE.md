@@ -1,6 +1,6 @@
 # Pharos architecture
 
-Status: build steps 1–6 are implemented (§17). What is still design is marked where it appears (for example the `/metrics` series listed in §13 as not exported yet, and model aliases in §9). Read [STRATEGY.md](STRATEGY.md) first. That doc says *what* Pharos does and *for whom*. This one says *how*.
+Status: build steps 1–6 are implemented (§17). What is still design is marked where it appears (for example the `/metrics` series listed in §13 as not exported yet). Read [STRATEGY.md](STRATEGY.md) first. That doc says *what* Pharos does and *for whom*. This one says *how*.
 
 Design goals, in priority order:
 
@@ -483,7 +483,7 @@ Peer endpoints are served on a separate listener (§12), never on the public one
 
 Feedback is still best-effort: a response with no usage leaves the stats unchanged, and its usage counts as unknown, never 0.
 
-**Model names.** v1 routes exact names only. An optional alias map (design, not built) (e.g. `llama-8b` → `ollama:llama3.1:8b`, `vllm:meta-llama/Llama-3.1-8B-Instruct`) rewrites `model` when forwarding.
+**Model names.** Pharos routes exact names. A backend's `aliases` (§10) map the engine's name for a model to the name clients use; targets carry the client's name, and `model` is rewritten to the engine's when forwarding.
 `// ponytail: alias rewrite re-encodes the body; do a targeted byte rewrite if it shows in profiles`
 
 **Readiness and drain.** Together these make restarts and rolling updates invisible to clients:
