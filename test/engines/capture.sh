@@ -2,7 +2,7 @@
 # Spin up one engine version, drive it through idle → loaded → busy → cold → saturated → cancelled, and save
 # what it reports as raw layer-2 captures (ARCHITECTURE §14, testing skill "Engine path").
 #
-#   test/engines/capture.sh <engine> [version]     # version defaults to the latest release
+#   test/engines/capture.sh <engine> [version]     # version defaults to the newest release with an image
 #
 # <engine> is a directory next to this script holding profile.sh and usually compose.yaml.
 # A version that needs a different setup gets <engine>/<version>.compose.yaml, merged on top.
@@ -36,14 +36,32 @@ down() { compose down; }
 logs() { compose logs --no-color --no-log-prefix; }
 alive() { [ -n "$(compose ps -q --status running)" ]; }
 digest() { docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" 2>/dev/null || echo "$IMAGE"; }
+published() { docker manifest inspect "$1" >/dev/null 2>&1; } # the registry has the image; profile may override
 needs() { :; }                # CPU flags the image needs (/proc/cpuinfo names); profile may override
 skip() { # exit 77: TestLive skips instead of failing
   echo "skip: $*"; [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=$ENGINE $VERSION skipped::$*"; exit 77
 }
 
 source "$ENGINE/profile.sh" # sets REPO, MODEL, image(); may override the defaults and functions above
-export VERSION=${2:-$(gh api "repos/$REPO/releases/latest" --jq .tag_name)}
-export IMAGE; IMAGE=$(image)
+export VERSION IMAGE
+if [ -n "${2:-}" ]; then
+  VERSION=$2 IMAGE=
+  IMAGE=$(image)
+else
+  # The newest release whose image exists. Releases are tagged hours or weeks before their image is pushed, or
+  # never get one (llama.cpp v0.6.0 to v1.0.0): the nightly then ran nothing, and drift would have gone unseen.
+  latest=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+  tags=$(gh api "repos/$REPO/releases?per_page=30" --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
+  for VERSION in "$latest" $(grep -vxF "$latest" <<<"$tags"); do
+    IMAGE=$(image 2>/dev/null) && published "$IMAGE" && break
+    IMAGE=
+  done
+  [ -n "$IMAGE" ] || { echo "no image for $latest or the releases before it"; exit 1; }
+  if [ "$VERSION" != "$latest" ]; then
+    echo "warning: $latest has no image yet, testing $VERSION"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=$ENGINE $latest not tested::it has no image yet, tested $VERSION instead"
+  fi
+fi
 OUT=${CAPTURE_OUT:-../../internal/engine/testdata/$ENGINE/$VERSION}
 for f in $(needs); do grep -qws "$f" /proc/cpuinfo || skip "$IMAGE needs $f, which this host lacks"; done
 
