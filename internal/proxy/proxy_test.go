@@ -28,9 +28,23 @@ import (
 
 // Layer 3: proxy + sched + policy + prefix + state against fake engines.
 
-type clock struct{ now time.Time }
+// clock is stepped by the test while handlers of finished replies still read it.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
 
-func (c *clock) Now() time.Time { return c.now }
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *clock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
 
 type env struct {
 	c   *clock
@@ -47,7 +61,7 @@ type env struct {
 // start wires Pharos to the backends. The state doesn't scrape until round.
 func start(t testing.TB, specs ...state.BackendSpec) *env {
 	t.Helper()
-	c := &clock{time.Unix(1_790_000_000, 0)}
+	c := &clock{now: time.Unix(1_790_000_000, 0)}
 	var sc *sched.Sched
 	st := state.New(specs, state.Options{Now: c.Now, OnUpdate: func() { sc.Kick() }})
 	sc = sched.New(st, prefix.New(1000), sched.Config{Policy: policy.Defaults})
@@ -69,7 +83,25 @@ func start(t testing.TB, specs ...state.BackendSpec) *env {
 func (e *env) rounds(n int) {
 	for range n {
 		e.st.ScrapeAll(context.Background())
-		e.c.now = e.c.now.Add(time.Second)
+		e.c.add(time.Second)
+	}
+}
+
+// history returns today's usage once n requests are in it. A client has its
+// whole reply a moment before the handler records the request's usage.
+func (e *env) history(t *testing.T, by usage.By, n uint64) []usage.Row {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; runtime.Gosched() {
+		rows, got := e.u.History(e.c.Now(), e.c.Now(), by), uint64(0)
+		for _, r := range rows {
+			got += r.Requests
+		}
+		if got >= n {
+			return rows
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("usage has %d requests, want %d: %+v", got, n, rows)
+		}
 	}
 }
 
@@ -277,7 +309,7 @@ func TestRetryAndEjectOnConnectionRefused(t *testing.T) {
 		t.Errorf("live served %d of 3", live.Counters().Requests)
 	}
 	for _, tg := range e.st.Targets("m") {
-		if tg.Backend.Spec.URL == dead.URL() && tg.View(e.c.now).Up {
+		if tg.Backend.Spec.URL == dead.URL() && tg.View(e.c.Now()).Up {
 			t.Error("refused backend not ejected")
 		}
 	}
@@ -526,7 +558,7 @@ func TestKeys(t *testing.T) {
 		if status, _, _ := e.send(t, "/v1/chat/completions", "alice-key", body); status != 200 {
 			t.Fatalf("status %d", status)
 		}
-		rows := e.u.History(e.c.now, e.c.now, usage.ByKey)
+		rows := e.history(t, usage.ByKey, 1)
 		if len(rows) != 1 || rows[0].Name != "alice" || rows[0].Requests != 1 || rows[0].PromptTok == 0 || rows[0].CompletionTok == 0 || rows[0].Unmetered != 0 {
 			t.Errorf("rows %+v", rows)
 		}
@@ -558,8 +590,13 @@ func TestKeys(t *testing.T) {
 		if status, _, _ := e.send(t, "/v1/chat/completions", "bob-key", body); status != 200 {
 			t.Fatalf("first request: %d", status)
 		}
+		for deadline := time.Now().Add(5 * time.Second); e.u.TokensToday("bob") == 0; runtime.Gosched() {
+			if time.Now().After(deadline) {
+				t.Fatal("the first request's tokens were never recorded")
+			}
+		}
 		status, code, retry := e.send(t, "/v1/chat/completions", "bob-key", body)
-		if want := fmt.Sprint(int(e.c.now.Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(e.c.now).Seconds())); status != 429 || code != "insufficient_quota" || retry != want {
+		if want := fmt.Sprint(int(e.c.Now().Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(e.c.Now()).Seconds())); status != 429 || code != "insufficient_quota" || retry != want {
 			t.Errorf("%d %s retry-after %s, want %s", status, code, retry, want)
 		}
 	})
@@ -810,7 +847,7 @@ func TestEveryRecordedReplyShapeIsServedAndMetered(t *testing.T) {
 			if !c.streamed && !json.Valid(b) {
 				t.Errorf("reply isn't the engine's JSON body: %s", b)
 			}
-			rows := e.u.History(e.c.now, e.c.now, usage.ByKey)
+			rows := e.history(t, usage.ByKey, 1)
 			if len(rows) != 1 || rows[0].Requests != 1 || rows[0].PromptTok == 0 || rows[0].Unmetered != 0 || c.completion != (rows[0].CompletionTok > 0) {
 				t.Errorf("usage %+v", rows)
 			}
@@ -872,7 +909,7 @@ func TestMixedEngineFleet(t *testing.T) {
 				t.Fatalf("%s: %d", m, code)
 			}
 		}
-		for _, row := range e.u.History(e.c.now, e.c.now, usage.ByModel) {
+		for _, row := range e.history(t, usage.ByModel, 3) {
 			if row.PromptTok == 0 || row.CompletionTok == 0 || row.Unmetered != 0 {
 				t.Errorf("%+v", row)
 			}
