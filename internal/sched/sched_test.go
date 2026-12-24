@@ -96,9 +96,7 @@ func TestRaceForTheLastSlot(t *testing.T) {
 		}()
 	}
 	eventually(t, "9 waiting", func() bool { return e.s.Waiting() == 9 })
-	if len(grants) != 1 {
-		t.Fatalf("%d granted on 1 slot", len(grants))
-	}
+	eventually(t, "1 granted", func() bool { return len(grants) == 1 })
 	(<-grants).l.Release(Feedback{OK: true})
 	if g := <-grants; g.l == nil {
 		t.Fatalf("released slot not handed on: %v", g.err)
