@@ -102,6 +102,9 @@ type model struct {
 	// (Ollama and llama.cpp); nil: one cache shared by every slot (vLLM).
 	perSlot []*cache
 	busy    []bool
+	// prefill is held while a prompt is prefilled: one at a time, in order,
+	// whatever slots are free. nil: prompts prefill side by side (vLLM, not measured).
+	prefill chan struct{}
 }
 
 // New starts a fake engine. Close it when done.
@@ -121,6 +124,10 @@ func New(cfg Config) *Engine {
 			for i := range md.perSlot {
 				md.perSlot[i] = newCache(cfg.CacheTokens)
 			}
+			// llama.cpp v1.2.0 with a free slot: a 105-token prompt took 0.4 s
+			// alone and 9.2 s beside a 2,000-token one; Ollama 0.40.25: 0.3 s
+			// and 4.4 s beside 1,500 (CPU, 2026-12-24).
+			md.prefill = make(chan struct{}, 1)
 		}
 		e.models[m.Name] = md
 		e.order = append(e.order, m.Name)
@@ -482,10 +489,22 @@ func (e *Engine) serveInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loadDur := time.Since(start)
-	if e.sleep(ctx, float64(promptTok-cached)*e.cfg.PrefillSecTok) != nil {
+	if m.prefill != nil {
+		select {
+		case m.prefill <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+	}
+	start = time.Now() // the engine's prompt time leaves out the wait for its turn (llama.cpp v1.2.0 prompt_ms)
+	err := e.sleep(ctx, float64(promptTok-cached)*e.cfg.PrefillSecTok)
+	prefillDur := time.Since(start)
+	if m.prefill != nil {
+		<-m.prefill
+	}
+	if err != nil {
 		return
 	}
-	prefillDur := time.Since(start) - loadDur
 	e.mu.Lock()
 	if c = m.cache; slot >= 0 {
 		c = newCache(e.cfg.CacheTokens) // a slot holds only the prompt it serves now

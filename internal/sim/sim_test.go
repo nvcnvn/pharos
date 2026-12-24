@@ -345,12 +345,14 @@ func TestSimulate(t *testing.T) {
 	// reported, not asserted: at light load p95 is the first cold loads under
 	// every policy, and cost's p50 is often worse at 24 users because it queues
 	// on a warm host rather than load a second copy (ARCHITECTURE §16,
-	// questions 5 and 10).
+	// questions 5 and 10). Since the fakes prefill one prompt at a time
+	// (2026-12-24) hits tie at 48 users, within 1 point either way on repeated
+	// runs, also without the backlog term: hence the margin.
 	rr, cost := res["round-robin"], res[policy.Cost]
 	if cost.failed > 0 {
 		t.Errorf("cost: %d failed requests", cost.failed)
 	}
-	if cost.hitRate() < rr.hitRate() || cost.loads > rr.loads {
+	if cost.hitRate() < rr.hitRate()-0.02 || cost.loads > rr.loads {
 		t.Errorf("cost should be no worse than round-robin on prefix-cache hits and model loads")
 	}
 }
